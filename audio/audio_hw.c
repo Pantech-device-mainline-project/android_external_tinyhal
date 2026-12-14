@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <cutils/log.h>
 #include <cutils/properties.h>
@@ -2850,8 +2851,13 @@ static int adev_open(const hw_module_t *module, const char *name,
     adev->hw_device.close_input_stream = adev_close_input_stream;
     adev->hw_device.dump = adev_dump;
 
+    /* audio.<device>.xml, else the one of the SoC: audio.<board platform>.xml */
     property_get("ro.product.vendor.device", property, "generic");
     snprintf(file_name, sizeof(file_name), "%s/audio.%s.xml", ETC_PATH, property);
+    if (access(file_name, R_OK) != 0) {
+        property_get("ro.board.platform", property, "generic");
+        snprintf(file_name, sizeof(file_name), "%s/audio.%s.xml", ETC_PATH, property);
+    }
 
     ALOGV("Reading configuration from %s\n", file_name);
     adev->cm = init_audio_config(file_name);
