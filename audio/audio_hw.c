@@ -125,6 +125,8 @@ struct audio_device {
 
     /* The open PCM output streams, see voice_start_l() */
     struct stream_out_pcm *pcm_outs[8];
+    /* The output of the calls of the apps, see call_set_acdb_l() */
+    const struct hw_stream *voip_out;
 
     float voice_volume;
     /* Gains of the call volume controls before the call, see below */
@@ -138,6 +140,7 @@ static void do_out_pcm_standby(struct stream_out_pcm *out);
 static void voice_route_l(struct audio_device *adev);
 static void voice_reroute_l(struct audio_device *adev);
 static void voice_set_volume_l(struct audio_device *adev, float volume);
+static void call_set_acdb_l(struct audio_device *adev, uint32_t out_devices);
 static void voice_set_parameters_l(struct audio_device *adev,
                                    struct str_parms *parms);
 
@@ -186,7 +189,20 @@ struct stream_out_pcm {
     int hw_channel_count;       /* Actual number of output channels */
     unsigned int frames_written;
     struct timespec timestamp;
+
+    /*
+     * The output of the calls of the apps has no gain control of its own:
+     * it takes the volume of AudioFlinger in software
+     */
+    float sw_volume;
+    int16_t *sw_buffer;
+    size_t sw_buffer_size;
 };
+
+static bool out_is_voip(const struct stream_out_common *out)
+{
+    return out->hw == out->dev->voip_out;
+}
 
 #ifdef TINYHAL_COMPRESS_PLAYBACK
 struct stream_out_compress {
@@ -428,6 +444,8 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
         apply_route(out->hw, v);
         if (v) {
             adev->out_devices = v;
+            if (out->hw == adev->voip_out)
+                call_set_acdb_l(adev, v);
             voice_reroute_l(adev);
         }
     }
@@ -547,6 +565,15 @@ static int out_set_volume(struct audio_stream_out *stream, float left, float rig
     struct stream_out_common *out = (struct stream_out_common *)stream;
     int l_pc = volume_to_percent(left);
     int r_pc = volume_to_percent(right);
+
+    if (out_is_voip(out)) {
+        struct stream_out_pcm *pcm_out = (struct stream_out_pcm *)out;
+
+        pthread_mutex_lock(&out->lock);
+        pcm_out->sw_volume = (left + right) / 2.0f;
+        pthread_mutex_unlock(&out->lock);
+        return 0;
+    }
 
     ALOGV("out_set_volume (%f,%f) -> (%d%%,%d%%)", left, right, l_pc, r_pc);
 
@@ -715,6 +742,9 @@ static unsigned int out_pcm_cfg_rate(struct stream_out_pcm *out)
 {
     if (out->common.hw->rate != 0) {
         return out->common.hw->rate;
+    } else if (out->common.sample_rate != 0) {
+        /* A stream that names no rate plays at the rate of the stream */
+        return out->common.sample_rate;
     } else {
         return OUT_RATE_DEFAULT;
     }
@@ -893,9 +923,30 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
         out->common.standby = false;
     }
 
+    if (out_is_voip(&out->common) && out->sw_volume < 1.0f &&
+        out->common.format == AUDIO_FORMAT_PCM_16_BIT) {
+        const int16_t *in = buffer;
+        size_t i, n = bytes / sizeof(int16_t);
+
+        if (out->sw_buffer_size < bytes) {
+            int16_t *b = realloc(out->sw_buffer, bytes);
+
+            if (!b) {
+                ret = -ENOMEM;
+                goto exit;
+            }
+            out->sw_buffer = b;
+            out->sw_buffer_size = bytes;
+        }
+        for (i = 0; i < n; i++)
+            out->sw_buffer[i] = (int16_t)lrintf(in[i] * out->sw_volume);
+        buffer = out->sw_buffer;
+    }
+
     ret = pcm_write(out->pcm, buffer, bytes);
     ALOGV_IF(ret < 0, "out_pcm_write: pcm_write failed: %d", ret);
-    if (ret < 0 && errno == EPIPE) {
+    /* Reopening the output of a call of an app would restart the call */
+    if (ret < 0 && errno == EPIPE && !out_is_voip(&out->common)) {
         /*
          * Reopen the PCM on an underrun rather than let it be prepared
          * again: the q6asm front end restarted that way keeps
@@ -951,7 +1002,11 @@ static int out_pcm_get_presentation_position(const struct audio_stream_out *stre
 
 static void do_close_out_pcm(struct audio_stream_out *stream)
 {
+    struct stream_out_pcm *out = (struct stream_out_pcm *)stream;
+
     out_pcm_standby(&stream->common);
+    free(out->sw_buffer);
+    out->sw_buffer = NULL;
     do_close_out_common(stream);
 }
 
@@ -959,6 +1014,7 @@ static int do_init_out_pcm(struct stream_out_pcm *out,
                            const struct audio_config *config)
 {
     out->common.close = do_close_out_pcm;
+    out->sw_volume = 1.0f;
     out->common.stream.common.standby = out_pcm_standby;
     out->common.stream.write = out_pcm_write;
     out->common.stream.get_render_position = out_pcm_get_render_position;
@@ -1807,6 +1863,9 @@ static unsigned int in_pcm_cfg_rate(struct stream_in_pcm *in)
 {
     if (in->common.hw->rate != 0) {
         return in->common.hw->rate;
+    } else if (in->common.sample_rate != 0) {
+        /* A stream that names no rate records at the rate of the stream */
+        return in->common.sample_rate;
     } else {
         return IN_RATE_DEFAULT;
     }
@@ -1974,6 +2033,13 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
         stream_name = "fm tuner";
         break;
 
+    case AUDIO_SOURCE_VOICE_COMMUNICATION:
+        /* Calls of the apps, but a Bluetooth headset takes them without the DSP */
+        stream_name = !(devices & AUDIO_DEVICE_IN_ALL_SCO & ~AUDIO_DEVICE_BIT_IN) &&
+                      (in->common.sample_rate == 8000 ||
+                       in->common.sample_rate == 16000) ? "voip in" : NULL;
+        break;
+
     default:
         stream_name = NULL;
         break;
@@ -1993,6 +2059,8 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
         /* Try to open a stream specific to the chosen input source */
         hw = get_named_stream(in->common.dev->cm, stream_name);
         ALOGV_IF(hw != NULL, "Changing input source to %s", stream_name);
+        if (hw)
+            apply_route(hw, devices);
     }
 
     if (!hw) {
@@ -2229,7 +2297,23 @@ static int adev_open_output_stream_v3(struct audio_hw_device *dev,
           config->format, config->channel_mask, config->sample_rate, flags);
 
     devices &= AUDIO_DEVICE_OUT_ALL;
-    const struct hw_stream *hw = get_stream(adev->cm, devices, flags, config);
+    const struct hw_stream *hw = NULL;
+    /*
+     * Calls of the apps (VoIP) have their own stream: the DSP runs them
+     * through the processing of calls, as their microphone stream
+     */
+    if ((flags & AUDIO_OUTPUT_FLAG_VOIP_RX) &&
+        is_named_stream_defined(adev->cm, "voip out")) {
+        hw = get_named_stream(adev->cm, "voip out");
+        if (hw) {
+            pthread_mutex_lock(&adev->lock);
+            adev->voip_out = hw;
+            call_set_acdb_l(adev, devices);
+            pthread_mutex_unlock(&adev->lock);
+        }
+    }
+    if (!hw)
+        hw = get_stream(adev->cm, devices, flags, config);
     if (!hw) {
         ALOGE("No suitable output stream for devices=0x%x flags=0x%x format=0x%x",
               devices, flags, config->format);
@@ -2314,6 +2398,8 @@ static void adev_close_output_stream(struct audio_hw_device *dev,
         if (adev->pcm_outs[i] == (struct stream_out_pcm *)out)
             adev->pcm_outs[i] = NULL;
     }
+    if (out->hw == adev->voip_out)
+        adev->voip_out = NULL;
     pthread_mutex_unlock(&adev->lock);
 
     (out->close)(stream);
@@ -2363,11 +2449,28 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
 
     devices &= AUDIO_DEVICE_IN_ALL;
     const struct hw_stream *hw = NULL;
-    /* The FM tuner has its own stream: its audio does not come from the codec */
+    bool named = false;
+    /*
+     * The FM tuner has its own stream: its audio does not come from the codec.
+     * So have the calls of the apps, at the rates of calls, unless on a
+     * Bluetooth headset: the DSP runs them through the processing of calls.
+     */
     if (source == AUDIO_SOURCE_FM_TUNER)
         hw = get_named_stream(adev->cm, "fm tuner");
+    else if (source == AUDIO_SOURCE_VOICE_COMMUNICATION &&
+             !(devices & AUDIO_DEVICE_IN_ALL_SCO & ~AUDIO_DEVICE_BIT_IN) &&
+             (config->sample_rate == 8000 || config->sample_rate == 16000) &&
+             is_named_stream_defined(adev->cm, "voip in")) {
+        hw = get_named_stream(adev->cm, "voip in");
+        if (hw) {
+            apply_route(hw, devices);
+            named = true;
+        }
+    }
     if (!hw)
         hw = get_stream(adev->cm, devices, 0, config);
+    ALOGV("open input: source %d, rate %u, devices 0x%x%s", source,
+          config->sample_rate, devices, named ? ", voip" : "");
     if (!hw) {
         ALOGE("No suitable input stream for devices=0x%x flags=0x%x format=0x%x",
               devices, flags, config->format);
@@ -2393,8 +2496,9 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
     if (ret < 0) {
         goto fail;
     }
-    /* already on the stream of the FM tuner: keep it on the input_source set_parameter() */
-    if (source == AUDIO_SOURCE_FM_TUNER)
+    /* already on the stream of the source: keep it on the input_source set_parameter() */
+    if (source == AUDIO_SOURCE_FM_TUNER ||
+        (source == AUDIO_SOURCE_VOICE_COMMUNICATION && named))
         in->common.input_source = source;
 
     ret = do_init_in_pcm(in, config);
@@ -2604,11 +2708,52 @@ static uint32_t voice_mic_for(uint32_t out_devices)
     return AUDIO_DEVICE_IN_BUILTIN_MIC;
 }
 
+/*
+ * Calibration of the processing of calls, as the "global" stream of the
+ * config gives it for the output device of a call:
+ *   "voice acdb rx ctl", "voice acdb tx ctl"   the controls of the ids
+ *   "voice acdb <device>"                      "<rx id>,<tx id>" for
+ *       earpiece, speaker, headphone and headset
+ * Devices without ids, such as a Bluetooth headset, run without (0).
+ */
+static void call_set_acdb_l(struct audio_device *adev, uint32_t out_devices)
+{
+    struct mixer *mixer = get_mixer(adev->cm);
+    const char *rx_ctl = NULL, *tx_ctl = NULL, *ids = NULL;
+    const char *name;
+    unsigned int rx = 0, tx = 0;
+
+    if (!adev->global_stream ||
+        get_stream_constant_string(adev->global_stream, "voice acdb rx ctl", &rx_ctl) < 0 ||
+        get_stream_constant_string(adev->global_stream, "voice acdb tx ctl", &tx_ctl) < 0)
+        return;
+
+    if (out_devices & AUDIO_DEVICE_OUT_ALL_SCO)
+        name = NULL;
+    else if (out_devices & AUDIO_DEVICE_OUT_WIRED_HEADSET)
+        name = "voice acdb headset";
+    else if (out_devices & AUDIO_DEVICE_OUT_WIRED_HEADPHONE)
+        name = "voice acdb headphone";
+    else if (out_devices & AUDIO_DEVICE_OUT_SPEAKER)
+        name = "voice acdb speaker";
+    else
+        name = "voice acdb earpiece";
+
+    if (name && get_stream_constant_string(adev->global_stream, name, &ids) == 0 &&
+        sscanf(ids, "%u,%u", &rx, &tx) != 2)
+        rx = tx = 0;
+
+    ALOGV("calls: acdb ids %u/%u for out devices 0x%x", rx, tx, out_devices);
+    set_ctl_all(mixer, rx_ctl, rx);
+    set_ctl_all(mixer, tx_ctl, tx);
+}
+
 static void voice_route_l(struct audio_device *adev)
 {
     if (!adev->voice.out_hw)
         return;
 
+    call_set_acdb_l(adev, adev->out_devices);
     apply_route(adev->voice.out_hw, adev->out_devices);
     if (adev->voice.in_hw)
         apply_route(adev->voice.in_hw, voice_mic_for(adev->out_devices));
