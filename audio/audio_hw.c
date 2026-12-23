@@ -2344,6 +2344,18 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
 
     *stream_in = NULL;
 
+    /*
+     * The policy manager leaves out what a port with more than one
+     * configuration does not pin down: take the defaults of the stream
+     * then, as a zero there would give a stream of zero-sized frames
+     */
+    if (config->format == AUDIO_FORMAT_DEFAULT)
+        config->format = AUDIO_FORMAT_PCM_16_BIT;
+    if (config->channel_mask == AUDIO_CHANNEL_NONE)
+        config->channel_mask = IN_CHANNEL_MASK_DEFAULT;
+    if (config->sample_rate == 0)
+        config->sample_rate = IN_RATE_DEFAULT;
+
     devices &= AUDIO_DEVICE_IN_ALL;
     const struct hw_stream *hw = NULL;
     /* The FM tuner has its own stream: its audio does not come from the codec */
