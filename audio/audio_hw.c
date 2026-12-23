@@ -120,6 +120,7 @@ struct audio_device {
         const struct hw_stream *in_hw;
         struct pcm *rx;
         struct pcm *tx;
+        bool sco;           /* runs on the "voice call <vsid> sco" stream */
     } voice;
 
     /* The open PCM output streams, see voice_start_l() */
@@ -135,6 +136,7 @@ struct stream_out_pcm;
 static void do_out_pcm_standby(struct stream_out_pcm *out);
 
 static void voice_route_l(struct audio_device *adev);
+static void voice_reroute_l(struct audio_device *adev);
 static void voice_set_volume_l(struct audio_device *adev, float volume);
 static void voice_set_parameters_l(struct audio_device *adev,
                                    struct str_parms *parms);
@@ -426,7 +428,7 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
         apply_route(out->hw, v);
         if (v) {
             adev->out_devices = v;
-            voice_route_l(adev);
+            voice_reroute_l(adev);
         }
     }
 
@@ -2567,6 +2569,11 @@ static int adev_set_master_volume(struct audio_hw_device *dev, float volume)
  * <vsid>" stream connects that session to the back ends and gives its PCM.
  * The output streams already route the output device, the "voice call
  * mic" stream routes the microphone that goes with it.
+ *
+ * A Bluetooth headset does not hang off the codec but off other back ends
+ * of the DSP, and the DSP takes the ports of a session only when it starts:
+ * a "voice call <vsid> sco" stream, if there is one, connects the session
+ * to those, and moving the call between it and the phone restarts it.
  *********************************************************************/
 
 #define VOICE_CALL_ACTIVE 2
@@ -2575,6 +2582,8 @@ static uint32_t voice_mic_for(uint32_t out_devices)
 {
     if (out_devices & AUDIO_DEVICE_OUT_WIRED_HEADSET)
         return AUDIO_DEVICE_IN_WIRED_HEADSET;
+    if (out_devices & AUDIO_DEVICE_OUT_ALL_SCO)
+        return AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET;
     return AUDIO_DEVICE_IN_BUILTIN_MIC;
 }
 
@@ -2669,6 +2678,7 @@ static void voice_stop_l(struct audio_device *adev)
     release_stream(adev->voice.out_hw);
     adev->voice.in_hw = NULL;
     adev->voice.out_hw = NULL;
+    adev->voice.sco = false;
     /* Give the playback paths their gains back */
     voice_set_volume_l(adev, -1.0f);
     ALOGI("voice: session %08" PRIX32 " stopped", adev->voice.vsid);
@@ -2678,10 +2688,21 @@ static void voice_stop_l(struct audio_device *adev)
 static void voice_start_l(struct audio_device *adev, uint32_t vsid)
 {
     uint32_t card = 0, device = 0;
-    char name[32];
+    char name[40];
 
-    snprintf(name, sizeof(name), "voice call %08" PRIX32, vsid);
-    adev->voice.out_hw = get_named_stream(adev->cm, name);
+    if (!adev->out_devices)
+        adev->out_devices = AUDIO_DEVICE_OUT_EARPIECE;
+
+    snprintf(name, sizeof(name), "voice call %08" PRIX32 " sco", vsid);
+    if ((adev->out_devices & AUDIO_DEVICE_OUT_ALL_SCO) &&
+        is_named_stream_defined(adev->cm, name)) {
+        adev->voice.out_hw = get_named_stream(adev->cm, name);
+        adev->voice.sco = adev->voice.out_hw != NULL;
+    }
+    if (!adev->voice.out_hw) {
+        snprintf(name, sizeof(name), "voice call %08" PRIX32, vsid);
+        adev->voice.out_hw = get_named_stream(adev->cm, name);
+    }
     if (!adev->voice.out_hw) {
         ALOGW("voice: no \"%s\" stream", name);
         return;
@@ -2695,8 +2716,6 @@ static void voice_start_l(struct audio_device *adev, uint32_t vsid)
         return;
     }
 
-    if (!adev->out_devices)
-        adev->out_devices = AUDIO_DEVICE_OUT_EARPIECE;
     voice_route_l(adev);
 
     /* The session starts once both directions are open */
@@ -2711,6 +2730,28 @@ static void voice_start_l(struct audio_device *adev, uint32_t vsid)
     voice_set_volume_l(adev, adev->voice_volume);
     ALOGI("voice: session %08" PRIX32 " started on pcm %u:%u, out devices 0x%x",
           vsid, card, device, adev->out_devices);
+}
+
+/* The output devices changed: restart the session if it has to change ports */
+static void voice_reroute_l(struct audio_device *adev)
+{
+    uint32_t vsid = adev->voice.vsid;
+    bool sco = adev->out_devices & AUDIO_DEVICE_OUT_ALL_SCO;
+    char name[40];
+
+    if (!adev->voice.out_hw)
+        return;
+    if (sco != adev->voice.sco) {
+        snprintf(name, sizeof(name), "voice call %08" PRIX32 " sco", vsid);
+        if (!sco || is_named_stream_defined(adev->cm, name)) {
+            ALOGI("voice: moving session %08" PRIX32 " %s Bluetooth", vsid,
+                  sco ? "to" : "off");
+            voice_stop_l(adev);
+            voice_start_l(adev, vsid);
+            return;
+        }
+    }
+    voice_route_l(adev);
 }
 
 /* Runs the session the modem reports active while the mode is in call */
