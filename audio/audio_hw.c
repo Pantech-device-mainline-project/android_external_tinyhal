@@ -121,12 +121,17 @@ struct audio_device {
         struct pcm *rx;
         struct pcm *tx;
         bool sco;           /* runs on the "voice call <vsid> sco" stream */
+        bool speaker;       /* runs on the loudspeaker */
     } voice;
 
     /* The open PCM output streams, see voice_start_l() */
     struct stream_out_pcm *pcm_outs[8];
     /* The output of the calls of the apps, see call_set_acdb_l() */
     const struct hw_stream *voip_out;
+    /* Their input, open or not, see call_set_mics_l() */
+    const struct hw_stream *voip_in;
+    bool voip_in_open;
+    const char *call_mics;      /* case of "call mics" applied, or NULL */
 
     float voice_volume;
     /* Gains of the call volume controls before the call, see below */
@@ -141,6 +146,9 @@ static void voice_route_l(struct audio_device *adev);
 static void voice_reroute_l(struct audio_device *adev);
 static void voice_set_volume_l(struct audio_device *adev, float volume);
 static void call_set_acdb_l(struct audio_device *adev, uint32_t out_devices);
+static void call_set_mics_l(struct audio_device *adev, uint32_t in_devices);
+static const char *call_mics_for(uint32_t in_devices);
+static void call_release_mics_l(struct audio_device *adev);
 static void voice_set_parameters_l(struct audio_device *adev,
                                    struct str_parms *parms);
 
@@ -1651,6 +1659,12 @@ static void do_close_in_common(struct audio_stream *stream)
 
     if (in->hw != NULL) {
         release_stream(in->hw);
+        if (in->hw == in->dev->voip_in) {
+            pthread_mutex_lock(&in->dev->lock);
+            in->dev->voip_in_open = false;
+            call_release_mics_l(in->dev);
+            pthread_mutex_unlock(&in->dev->lock);
+        }
     }
 
     free(stream);
@@ -2001,14 +2015,15 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
 
     *was_changed = false;
 
-    if (!in->common.standby) {
-        ALOGE("attempt to change input source while active");
-        return -EINVAL;
-    }
-
+    /* The routing of a running stream comes with its source: let it through */
     if (in->common.input_source == new_source) {
         ALOGV("input source not changed");
         return 0;
+    }
+
+    if (!in->common.standby) {
+        ALOGE("attempt to change input source while active");
+        return -EINVAL;
     }
 
     /*
@@ -2052,6 +2067,12 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
      */
     if (in->common.hw != NULL) {
         release_stream(in->common.hw);
+        if (in->common.hw == in->common.dev->voip_in) {
+            pthread_mutex_lock(&in->common.dev->lock);
+            in->common.dev->voip_in_open = false;
+            call_release_mics_l(in->common.dev);
+            pthread_mutex_unlock(&in->common.dev->lock);
+        }
         in->common.hw = NULL;
     }
 
@@ -2061,6 +2082,13 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
         ALOGV_IF(hw != NULL, "Changing input source to %s", stream_name);
         if (hw)
             apply_route(hw, devices);
+        if (hw && new_source == AUDIO_SOURCE_VOICE_COMMUNICATION) {
+            pthread_mutex_lock(&in->common.dev->lock);
+            in->common.dev->voip_in = hw;
+            in->common.dev->voip_in_open = true;
+            call_set_mics_l(in->common.dev, devices);
+            pthread_mutex_unlock(&in->common.dev->lock);
+        }
     }
 
     if (!hw) {
@@ -2227,8 +2255,22 @@ static int in_pcm_set_parameters(struct audio_stream *stream, const char *kvpair
         in->common.devices = new_routing;
 
         if (in->common.hw) {
+            struct audio_device *adev = in->common.dev;
+            const char *mics = call_mics_for(new_routing);
+
+            /* See call_set_mics_l() */
+            if (in->common.hw == adev->voip_in && !in->common.standby &&
+                mics && adev->call_mics && strcmp(mics, adev->call_mics))
+                do_in_pcm_standby(in);
+
             ALOGV("Apply routing=0x%x to input stream", new_routing);
             apply_route(in->common.hw, new_routing);
+            /* The device paths set the microphones: give a call its own */
+            if (in->common.hw == in->common.dev->voip_in) {
+                pthread_mutex_lock(&in->common.dev->lock);
+                call_set_mics_l(in->common.dev, new_routing);
+                pthread_mutex_unlock(&in->common.dev->lock);
+            }
         }
     }
 
@@ -2465,6 +2507,11 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
         if (hw) {
             apply_route(hw, devices);
             named = true;
+            pthread_mutex_lock(&adev->lock);
+            adev->voip_in = hw;
+            adev->voip_in_open = true;
+            call_set_mics_l(adev, devices);
+            pthread_mutex_unlock(&adev->lock);
         }
     }
     if (!hw)
@@ -2705,6 +2752,8 @@ static uint32_t voice_mic_for(uint32_t out_devices)
         return AUDIO_DEVICE_IN_WIRED_HEADSET;
     if (out_devices & AUDIO_DEVICE_OUT_ALL_SCO)
         return AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET;
+    if (out_devices & AUDIO_DEVICE_OUT_SPEAKER)
+        return AUDIO_DEVICE_IN_BACK_MIC;
     return AUDIO_DEVICE_IN_BUILTIN_MIC;
 }
 
@@ -2746,6 +2795,50 @@ static void call_set_acdb_l(struct audio_device *adev, uint32_t out_devices)
     ALOGV("calls: acdb ids %u/%u for out devices 0x%x", rx, tx, out_devices);
     set_ctl_all(mixer, rx_ctl, rx);
     set_ctl_all(mixer, tx_ctl, tx);
+
+}
+
+/*
+ * The microphones of a call on the built-in ones, as the "call mics" use
+ * case of the "global" stream sets them: "speaker" for the back microphone
+ * the policy picks for the loudspeaker, "handset" for the others, and "off"
+ * once the call lets them go. The device paths of the inputs set them too,
+ * so this comes after them. The codec loses a SLIMbus channel switched
+ * while it runs: the input of the call has to be in standby for a change.
+ */
+static const char *call_mics_for(uint32_t in_devices)
+{
+    const uint32_t other = (AUDIO_DEVICE_IN_WIRED_HEADSET | AUDIO_DEVICE_IN_ALL_SCO) &
+                           ~AUDIO_DEVICE_BIT_IN;
+
+    in_devices &= ~AUDIO_DEVICE_BIT_IN;
+    if (in_devices & other)
+        return NULL;
+    if (in_devices & AUDIO_DEVICE_IN_BACK_MIC & ~AUDIO_DEVICE_BIT_IN)
+        return "speaker";
+    if (in_devices & AUDIO_DEVICE_IN_BUILTIN_MIC & ~AUDIO_DEVICE_BIT_IN)
+        return "handset";
+    return NULL;
+}
+
+static void call_set_mics_l(struct audio_device *adev, uint32_t in_devices)
+{
+    const char *c = call_mics_for(in_devices);
+
+    if (!adev->global_stream || !c)
+        return;
+
+    ALOGV("calls: %s microphones", c);
+    if (apply_use_case(adev->global_stream, "call mics", c) == 0)
+        adev->call_mics = c;
+}
+
+static void call_release_mics_l(struct audio_device *adev)
+{
+    if (!adev->call_mics)
+        return;
+    apply_use_case(adev->global_stream, "call mics", "off");
+    adev->call_mics = NULL;
 }
 
 static void voice_route_l(struct audio_device *adev)
@@ -2755,8 +2848,12 @@ static void voice_route_l(struct audio_device *adev)
 
     call_set_acdb_l(adev, adev->out_devices);
     apply_route(adev->voice.out_hw, adev->out_devices);
-    if (adev->voice.in_hw)
-        apply_route(adev->voice.in_hw, voice_mic_for(adev->out_devices));
+    if (adev->voice.in_hw) {
+        uint32_t mic = voice_mic_for(adev->out_devices);
+
+        apply_route(adev->voice.in_hw, mic);
+        call_set_mics_l(adev, mic);
+    }
 }
 
 static struct pcm *voice_open_pcm(unsigned int card, unsigned int device,
@@ -2835,6 +2932,7 @@ static void voice_stop_l(struct audio_device *adev)
     if (adev->voice.in_hw) {
         apply_route(adev->voice.in_hw, 0);
         release_stream(adev->voice.in_hw);
+        call_release_mics_l(adev);
     }
     apply_route(adev->voice.out_hw, 0);
     release_stream(adev->voice.out_hw);
@@ -2870,6 +2968,7 @@ static void voice_start_l(struct audio_device *adev, uint32_t vsid)
         return;
     }
     adev->voice.vsid = vsid;
+    adev->voice.speaker = adev->out_devices & AUDIO_DEVICE_OUT_SPEAKER;
     adev->voice.in_hw = get_named_stream(adev->cm, "voice call mic");
     get_stream_constant_uint32(adev->voice.out_hw, "card", &card);
     if (get_stream_constant_uint32(adev->voice.out_hw, "device", &device) < 0) {
@@ -2899,10 +2998,22 @@ static void voice_reroute_l(struct audio_device *adev)
 {
     uint32_t vsid = adev->voice.vsid;
     bool sco = adev->out_devices & AUDIO_DEVICE_OUT_ALL_SCO;
+    bool speaker = adev->out_devices & AUDIO_DEVICE_OUT_SPEAKER;
     char name[40];
 
     if (!adev->voice.out_hw)
         return;
+    /*
+     * The microphones of the call change with the loudspeaker, see
+     * call_set_mics_l(): only where the config has them
+     */
+    if (!sco && adev->call_mics && speaker != adev->voice.speaker) {
+        ALOGI("voice: moving session %08" PRIX32 " %s the loudspeaker", vsid,
+              speaker ? "to" : "off");
+        voice_stop_l(adev);
+        voice_start_l(adev, vsid);
+        return;
+    }
     if (sco != adev->voice.sco) {
         snprintf(name, sizeof(name), "voice call %08" PRIX32 " sco", vsid);
         if (!sco || is_named_stream_defined(adev->cm, name)) {
