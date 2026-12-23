@@ -1979,6 +1979,16 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
         break;
     }
 
+    /*
+     * Let the stream go before taking the next: the paths of both may set
+     * the same controls, and the disable path of the old one would undo
+     * what the enable path of the new one just did
+     */
+    if (in->common.hw != NULL) {
+        release_stream(in->common.hw);
+        in->common.hw = NULL;
+    }
+
     if (stream_name) {
         /* Try to open a stream specific to the chosen input source */
         hw = get_named_stream(in->common.dev->cm, stream_name);
@@ -2001,11 +2011,6 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
          * A normal stream will be in standby and therefore device node
          * is closed when we get here.
          */
-
-        if (in->common.hw != NULL) {
-            release_stream(in->common.hw);
-        }
-
         in->common.hw = hw;
         in->common.input_source = new_source;
         *was_changed = true;
