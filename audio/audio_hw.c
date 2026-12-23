@@ -288,8 +288,35 @@ struct stream_in_pcm {
     int hw_channel_count;       /* Actual number of input channels */
     uint32_t period_size;       /* ... of PCM input */
 
+    /*
+     * Recording of a call: the DSP gives the uplink on the left and the
+     * downlink on the right, the source picks one or the mix of both
+     */
+    int call_record;
+
     struct in_resampler resampler;
 };
+
+enum {
+    CALL_RECORD_NONE,
+    CALL_RECORD_UPLINK,
+    CALL_RECORD_DOWNLINK,
+    CALL_RECORD_BOTH,
+};
+
+static int call_record_for(int source)
+{
+    switch (source) {
+    case AUDIO_SOURCE_VOICE_UPLINK:
+        return CALL_RECORD_UPLINK;
+    case AUDIO_SOURCE_VOICE_DOWNLINK:
+        return CALL_RECORD_DOWNLINK;
+    case AUDIO_SOURCE_VOICE_CALL:
+        return CALL_RECORD_BOTH;
+    default:
+        return CALL_RECORD_NONE;
+    }
+}
 
 static uint32_t out_get_sample_rate(const struct audio_stream *stream);
 static uint32_t in_get_sample_rate(const struct audio_stream *stream);
@@ -1751,9 +1778,21 @@ static int get_next_buffer(struct resampler_buffer_provider *buffer_provider,
         if ((in->common.channel_count == 1) && (in->hw_channel_count == 2)) {
             unsigned int i;
 
-            /* Discard right channel */
-            for (i = 1; i < rsp->frames_in; i++) {
-                rsp->buffer[i] = rsp->buffer[i * 2];
+            if (in->call_record == CALL_RECORD_BOTH) {
+                for (i = 0; i < rsp->frames_in; i++) {
+                    int v = rsp->buffer[i * 2] + rsp->buffer[i * 2 + 1];
+
+                    rsp->buffer[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+                }
+            } else if (in->call_record == CALL_RECORD_DOWNLINK) {
+                for (i = 0; i < rsp->frames_in; i++) {
+                    rsp->buffer[i] = rsp->buffer[i * 2 + 1];
+                }
+            } else {
+                /* Discard right channel */
+                for (i = 1; i < rsp->frames_in; i++) {
+                    rsp->buffer[i] = rsp->buffer[i * 2];
+                }
             }
         }
     }
@@ -1887,7 +1926,10 @@ static unsigned int in_pcm_cfg_rate(struct stream_in_pcm *in)
 
 static unsigned int in_pcm_cfg_channel_count(struct stream_in_pcm *in)
 {
-    if (in->common.channel_count != 0) {
+    /* The record port of calls takes both directions in stereo */
+    if (in->call_record != CALL_RECORD_NONE) {
+        return 2;
+    } else if (in->common.channel_count != 0) {
         return in->common.channel_count;
     } else {
         return IN_CHANNEL_COUNT_DEFAULT;
@@ -1972,7 +2014,8 @@ static int do_open_pcm_input(struct stream_in_pcm *in)
      * If the stream rate differs from the PCM rate, we need to
      * create a resampler.
      */
-    if (in_get_sample_rate(&in->common.stream.common) != config.rate) {
+    if (in_get_sample_rate(&in->common.stream.common) != config.rate ||
+        (int)config.channels != in->common.channel_count) {
         ret = in_resampler_init(in, config.rate, config.channels,
                                 pcm_frames_to_bytes(in->pcm, config.period_size));
         if (ret < 0) {
@@ -2012,6 +2055,7 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
     const char *stream_name;
     const struct hw_stream *hw = NULL;
     const int new_source = atoi(value);
+    bool named = false;
 
     *was_changed = false;
 
@@ -2048,6 +2092,12 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
         stream_name = "fm tuner";
         break;
 
+    case AUDIO_SOURCE_VOICE_CALL:
+    case AUDIO_SOURCE_VOICE_UPLINK:
+    case AUDIO_SOURCE_VOICE_DOWNLINK:
+        stream_name = "voice call record";
+        break;
+
     case AUDIO_SOURCE_VOICE_COMMUNICATION:
         /* Calls of the apps, but a Bluetooth headset takes them without the DSP */
         stream_name = !(devices & AUDIO_DEVICE_IN_ALL_SCO & ~AUDIO_DEVICE_BIT_IN) &&
@@ -2080,6 +2130,7 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
         /* Try to open a stream specific to the chosen input source */
         hw = get_named_stream(in->common.dev->cm, stream_name);
         ALOGV_IF(hw != NULL, "Changing input source to %s", stream_name);
+        named = hw != NULL;
         if (hw)
             apply_route(hw, devices);
         if (hw && new_source == AUDIO_SOURCE_VOICE_COMMUNICATION) {
@@ -2109,6 +2160,8 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
          */
         in->common.hw = hw;
         in->common.input_source = new_source;
+        in->call_record = named && !strcmp(stream_name, "voice call record") ?
+                          call_record_for(new_source) : CALL_RECORD_NONE;
         *was_changed = true;
         return 0;
     } else {
@@ -2499,7 +2552,14 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
      */
     if (source == AUDIO_SOURCE_FM_TUNER)
         hw = get_named_stream(adev->cm, "fm tuner");
-    else if (source == AUDIO_SOURCE_VOICE_COMMUNICATION &&
+    else if (call_record_for(source) != CALL_RECORD_NONE &&
+             is_named_stream_defined(adev->cm, "voice call record")) {
+        hw = get_named_stream(adev->cm, "voice call record");
+        if (hw) {
+            apply_route(hw, devices);
+            named = true;
+        }
+    } else if (source == AUDIO_SOURCE_VOICE_COMMUNICATION &&
              !(devices & AUDIO_DEVICE_IN_ALL_SCO & ~AUDIO_DEVICE_BIT_IN) &&
              (config->sample_rate == 8000 || config->sample_rate == 16000) &&
              is_named_stream_defined(adev->cm, "voip in")) {
@@ -2544,9 +2604,10 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
         goto fail;
     }
     /* already on the stream of the source: keep it on the input_source set_parameter() */
-    if (source == AUDIO_SOURCE_FM_TUNER ||
-        (source == AUDIO_SOURCE_VOICE_COMMUNICATION && named))
+    if (source == AUDIO_SOURCE_FM_TUNER || named)
         in->common.input_source = source;
+    if (named)
+        in->call_record = call_record_for(source);
 
     ret = do_init_in_pcm(in, config);
     if (ret < 0) {
