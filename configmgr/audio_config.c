@@ -340,6 +340,9 @@ struct parse_state {
 
     struct codec_probe  init_probe;
 
+    /* Parsing the extra file, which adds to the first one */
+    bool                is_extra;
+
     struct {
         int             index;
         struct parse_stack_entry entry[MAX_PARSE_DEPTH];
@@ -2157,6 +2160,33 @@ static int parse_codec_probe_end(struct parse_state *state)
     return 0;
 }
 
+/* The extra file adds to the devices, paths and streams of the first one */
+static struct path *find_path(struct dyn_array *array, int id)
+{
+    uint i;
+
+    for (i = 0; i < array->count; i++) {
+        if (array->paths[i].id == id) {
+            return &array->paths[i];
+        }
+    }
+
+    return NULL;
+}
+
+static struct device *find_device(struct dyn_array *array, uint32_t type)
+{
+    uint i;
+
+    for (i = 0; i < array->count; i++) {
+        if (array->devices[i].type == type) {
+            return &array->devices[i];
+        }
+    }
+
+    return NULL;
+}
+
 static int parse_path_start(struct parse_state *state)
 {
     const char *name = state->attribs.value[e_attrib_name];
@@ -2170,7 +2200,10 @@ static int parse_path_start(struct parse_state *state)
         return id;
     }
 
-    path = new_path(array, id);
+    path = state->is_extra ? find_path(array, id) : NULL;
+    if (path == NULL) {
+        path = new_path(array, id);
+    }
     if (path == NULL) {
         return -ENOMEM;
     }
@@ -2413,7 +2446,13 @@ static int parse_stream_start(struct parse_state *state)
     struct stream *s;
 
     if (name != NULL) {
-        if (find_named_stream(state->cm, name) != NULL) {
+        s = find_named_stream(state->cm, name);
+        if (s != NULL && state->is_extra) {
+            ALOGV("Add to stream '%s'", name);
+            state->current.stream = s;
+            return 0;
+        }
+        if (s != NULL) {
             ALOGE("Stream '%s' already declared", name);
             return -EINVAL;
         }
@@ -2545,6 +2584,13 @@ static int parse_device_start(struct parse_state *state)
 
     device_flag = p->device;
 
+    d = state->is_extra ? find_device(array, device_flag) : NULL;
+    if (d != NULL) {
+        ALOGV("Add to device '%s'", dev_name);
+        state->current.device = d;
+        return 0;
+    }
+
     if (device_flag != 0) {
         /* not the global device - add it to list of available devices */
         if (device_flag & AUDIO_DEVICE_BIT_IN) {
@@ -2643,6 +2689,12 @@ static int parse_mixer_start(struct parse_state *state)
     uint32_t card = MIXER_CARD_DEFAULT;
 
     ALOGV("parse_mixer_start");
+
+    /* The extra file is for the mixer already open */
+    if (state->is_extra) {
+        return 0;
+    }
+
     if (attrib_to_uint(&card, state, e_attrib_card) == 0) {
         if (state->attribs.value[e_attrib_name] != NULL) {
             ALOGE("Mixer must be configured by only one of 'card' OR 'name'. Both provided.");
@@ -2966,7 +3018,25 @@ static void print_ctls(const struct config_mgr *cm)
     }
 }
 
-static int parse_config_file(struct config_mgr *cm, const char *file_name)
+static int parse_extra_file(struct parse_state *state, const char *file_name)
+{
+    int ret;
+
+    fclose(state->file);
+    ret = open_config_file(state, file_name);
+    if (ret != 0) {
+        return ret;
+    }
+
+    state->is_extra = true;
+    XML_ParserReset(state->parser, NULL);
+    XML_SetUserData(state->parser, state);
+    XML_SetElementHandler(state->parser, parse_section_start, parse_section_end);
+    return do_parse(state);
+}
+
+static int parse_config_file(struct config_mgr *cm, const char *file_name,
+                             const char *extra_file_name)
 {
     struct parse_state *state;
     int ret = 0;
@@ -3022,6 +3092,10 @@ static int parse_config_file(struct config_mgr *cm, const char *file_name)
         }
     } while (state->init_probe.new_xml_file != NULL);
 
+    if (ret == 0 && extra_file_name != NULL) {
+        ret = parse_extra_file(state, extra_file_name);
+    }
+
     if (ret >= 0) {
         print_ctls(cm);
 
@@ -3039,7 +3113,8 @@ fail:
  * Initialization
  *********************************************************************/
 
-struct config_mgr *init_audio_config(const char *config_file_name)
+struct config_mgr *init_audio_config(const char *config_file_name,
+                                     const char *extra_file_name)
 {
     char *cwd_path;
     char *absolute_path = NULL;
@@ -3083,7 +3158,7 @@ struct config_mgr *init_audio_config(const char *config_file_name)
         config_file_name = absolute_path;
     }
 
-    ret = parse_config_file(mgr, config_file_name);
+    ret = parse_config_file(mgr, config_file_name, extra_file_name);
     free(absolute_path);
     if (ret != 0) {
         free_audio_config(mgr);

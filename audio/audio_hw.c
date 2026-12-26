@@ -3194,6 +3194,7 @@ static int adev_open(const hw_module_t *module, const char *name,
 {
     struct audio_device *adev;
     char file_name[80];
+    char extra_name[80];
     char property[PROPERTY_VALUE_MAX];
     int ret;
 
@@ -3235,7 +3236,12 @@ static int adev_open(const hw_module_t *module, const char *name,
     }
 
     ALOGV("Reading configuration from %s\n", file_name);
-    adev->cm = init_audio_config(file_name);
+    /* What the device adds to it: audio.<device>.extra.xml */
+    property_get("ro.product.vendor.device", property, "generic");
+    snprintf(extra_name, sizeof(extra_name), "%s/audio.%s.extra.xml", ETC_PATH, property);
+
+    adev->cm = init_audio_config(file_name,
+                                 access(extra_name, R_OK) == 0 ? extra_name : NULL);
     if (!adev->cm) {
         ret = -errno;
         ALOGE("Failed to open config file %s (%d)", file_name, ret);

@@ -108,9 +108,12 @@ return (stream->type == e_stream_out_hw)
 }
 
 /** Initialize audio config layer
+ * The extra file, if not NULL, adds controls to the <init> and the paths of
+ * the first one, use cases to its named streams, and devices and streams
  * On error return value is NULL and errno is set
  */
-struct config_mgr *init_audio_config(const char *config_file_name);
+struct config_mgr *init_audio_config(const char *config_file_name,
+                                     const char *extra_file_name);
 
 /** Delete audio config layer */
 void free_audio_config( struct config_mgr *cm );
