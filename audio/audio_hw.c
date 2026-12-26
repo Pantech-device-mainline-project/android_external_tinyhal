@@ -3124,11 +3124,15 @@ static void voice_set_parameters_l(struct audio_device *adev,
 static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
 {
     struct audio_device *adev = (struct audio_device *)dev;
+    const bool call = mode == AUDIO_MODE_IN_CALL || mode == AUDIO_MODE_IN_COMMUNICATION;
 
     ALOGV("adev_set_mode(%d)", mode);
 
     pthread_mutex_lock(&adev->lock);
     adev->mode = mode;
+    /* What calls leave out, if the config of the device has such a use case */
+    if (adev->global_stream)
+        apply_use_case(adev->global_stream, "call", call ? "on" : "off");
     voice_update_l(adev);
     pthread_mutex_unlock(&adev->lock);
 
