@@ -1018,15 +1018,16 @@ int apply_use_case( const struct hw_stream* stream,
                     const char *case_name)
 {
     struct stream *s = (struct stream *)stream;
-    struct usecase *puc = s->usecase_array.usecases;
+    /* From the last one: those of the extra file go before the others */
     int usecase_count = s->usecase_array.count;
+    struct usecase *puc = s->usecase_array.usecases + usecase_count - 1;
     struct scase *pcase;
     int case_count;
     int ret;
 
     ALOGV("apply_use_case(%p) %s=%s", stream, setting, case_name);
 
-    for (; usecase_count > 0; usecase_count--, puc++) {
+    for (; usecase_count > 0; usecase_count--, puc--) {
         if (0 == strcmp(puc->name, setting)) {
             pcase = puc->case_array.cases;
             case_count = puc->case_array.count;
@@ -1059,7 +1060,8 @@ int get_stream_constant_string(const struct hw_stream *stream,
     const int count = s->constants_array.count;
     int i;
 
-    for (i = 0; i < count; ++i) {
+    /* From the last one: those of the extra file go before the others */
+    for (i = count - 1; i >= 0; --i) {
         if (0 == strcmp(pc[i].name, name)) {
             *value = pc[i].value;
             return 0;
